@@ -18,7 +18,7 @@ import { hashPassword } from '../utils/password';
 import { getS3Config, type S3Secrets } from './storage';
 import { s3PutObject, s3GetObject, s3DeleteObject, s3ListObjects } from '../utils/s3sig';
 import { nowStr, todayStr } from '../utils/datetime';
-import { getConfig } from './config';
+import { getConfig, clearConfigCache } from './config';
 import { clearUserPermCache } from './auth';
 
 /** 超級管理員 ucode, 禁止刪除/禁用 */
@@ -1483,17 +1483,17 @@ const BACKUP_CONFIG_META: Record<string, { sorting: number; type: string; descri
 };
 
 /** 讀取定時備份配置（默認值與 0004_backup_config.sql 種子數據一致） */
-async function getBackupScheduleConfig(db: D1Database, kv: KVNamespace): Promise<BackupScheduleConfig> {
+async function getBackupScheduleConfig(db: D1Database, kv: KVNamespace, siteId: string = 'endoscopy'): Promise<BackupScheduleConfig> {
   const [enabled, frequency, time, weekday, keep, lastRun, excludeLogs, logRetentionDays, lastLogCleanup] = await Promise.all([
-    getConfig(db, kv, 'backup_schedule_enabled', '1'),
-    getConfig(db, kv, 'backup_schedule_frequency', 'weekly'),
-    getConfig(db, kv, 'backup_schedule_time', '03:00'),
-    getConfig(db, kv, 'backup_schedule_weekday', '1'),
-    getConfig(db, kv, 'backup_schedule_keep', '7'),
-    getConfig(db, kv, 'backup_last_run', ''),
-    getConfig(db, kv, 'backup_exclude_logs', '1'),
-    getConfig(db, kv, 'log_retention_days', '30'),
-    getConfig(db, kv, 'log_last_cleanup', ''),
+    getConfig(db, kv, 'backup_schedule_enabled', '1', siteId),
+    getConfig(db, kv, 'backup_schedule_frequency', 'weekly', siteId),
+    getConfig(db, kv, 'backup_schedule_time', '03:00', siteId),
+    getConfig(db, kv, 'backup_schedule_weekday', '1', siteId),
+    getConfig(db, kv, 'backup_schedule_keep', '7', siteId),
+    getConfig(db, kv, 'backup_last_run', '', siteId),
+    getConfig(db, kv, 'backup_exclude_logs', '1', siteId),
+    getConfig(db, kv, 'log_retention_days', '30', siteId),
+    getConfig(db, kv, 'log_last_cleanup', '', siteId),
   ]);
   return {
     enabled,
@@ -1512,8 +1512,9 @@ async function getBackupScheduleConfig(db: D1Database, kv: KVNamespace): Promise
 export async function handleGetBackupSchedule(
   db: D1Database,
   kv: KVNamespace,
+  siteId: string = 'endoscopy',
 ): Promise<Response> {
-  const config = await getBackupScheduleConfig(db, kv);
+  const config = await getBackupScheduleConfig(db, kv, siteId);
   return okData(config, '成功');
 }
 
@@ -1522,6 +1523,7 @@ export async function handleUpdateBackupSchedule(
   db: D1Database,
   kv: KVNamespace,
   body: { enabled?: string; frequency?: string; time?: string; weekday?: string; keep?: number; excludeLogs?: string; logRetentionDays?: number },
+  siteId: string = 'endoscopy',
 ): Promise<Response> {
   const updates: Array<{ name: string; value: string }> = [];
 
@@ -1550,7 +1552,7 @@ export async function handleUpdateBackupSchedule(
   }
 
   // 清除配置緩存
-  await kv.delete('config:all');
+  await clearConfigCache(kv, siteId);
 
   return ok('定時備份配置更新成功');
 }
@@ -1569,7 +1571,7 @@ async function applyBackupRetention(
 ): Promise<number> {
   if (keepCount <= 0) return 0;
 
-  const s3Config = await getS3Config(db, kv, s3Secrets);
+  const s3Config = await getS3Config(db, kv, s3Secrets, siteId);
   if (!s3Config) return 0;
 
   try {
@@ -1629,7 +1631,7 @@ export async function handleScheduledBackup(
   s3Secrets?: S3Secrets,
   queue?: Queue<BackupMessage> | null,
 ): Promise<void> {
-  const config = await getBackupScheduleConfig(db, kv);
+  const config = await getBackupScheduleConfig(db, kv, siteId);
   if (config.enabled !== '1') return;
 
   // 當前香港時間
@@ -1702,7 +1704,7 @@ export async function handleScheduledBackup(
         await db.prepare('INSERT INTO ay_config (name, value, type, sorting, description) VALUES (?, ?, ?, ?, ?)')
           .bind('backup_last_run', nowHk, meta.type, meta.sorting, meta.description).run();
       }
-      await kv.delete('config:all');
+      await clearConfigCache(kv, siteId);
 
       console.log(`[ScheduledBackup] ${siteId}: 定時備份任務已投遞 Queue (requestId: ${requestId})`);
 
@@ -1733,7 +1735,7 @@ async function executeScheduledBackupSync(
   excludeLogData: boolean,
 ): Promise<void> {
   try {
-    const s3Config = await getS3Config(db, kv, s3Secrets);
+    const s3Config = await getS3Config(db, kv, s3Secrets, siteId);
     if (!s3Config) {
       console.error(`[ScheduledBackup] ${siteId}: S3 存儲未配置，跳過`);
       return;
@@ -1784,7 +1786,7 @@ async function executeScheduledBackupSync(
       await db.prepare('INSERT INTO ay_config (name, value, type, sorting, description) VALUES (?, ?, ?, ?, ?)')
         .bind('backup_last_run', nowHk, meta.type, meta.sorting, meta.description).run();
     }
-    await kv.delete('config:all');
+    await clearConfigCache(kv, siteId);
 
     // 記錄日誌
     try {
@@ -1819,6 +1821,7 @@ export async function handleCleanupLogs(
   db: D1Database,
   kv: KVNamespace,
   days: number,
+  siteId: string = 'endoscopy',
 ): Promise<Response> {
   if (!days || days < 1) {
     return err('保留天數必須大於 0', 1001);
@@ -1858,7 +1861,7 @@ export async function handleCleanupLogs(
     } catch { /* 日誌寫入失敗不影響主流程 */ }
 
     // 清除配置緩存
-    await kv.delete('config:all');
+    await clearConfigCache(kv, siteId);
 
     return okData({ deleted: deleteCount, cutoff: cutoffStr }, `成功清理 ${deleteCount} 條舊日誌`);
   } catch (e) {
@@ -1920,7 +1923,7 @@ async function handleScheduledLogCleanup(
     const today = hkStr.slice(0, 10);
 
     // 讀取上次清理日期
-    const lastCleanup = await getConfig(db, kv, 'log_last_cleanup', '');
+    const lastCleanup = await getConfig(db, kv, 'log_last_cleanup', '', siteId);
     if (lastCleanup.slice(0, 10) === today) return; // 今天已清理
 
     // 計算截止日期
@@ -1937,7 +1940,7 @@ async function handleScheduledLogCleanup(
 
     if (deleteCount === 0) {
       // 沒有需要清理的記錄，仍然更新 last_cleanup 避免重複查詢
-      await updateLogCleanupTimestamp(db, kv, hkStr);
+      await updateLogCleanupTimestamp(db, kv, hkStr, siteId);
       return;
     }
 
@@ -1945,7 +1948,7 @@ async function handleScheduledLogCleanup(
     await db.prepare('DELETE FROM ay_syslog WHERE create_time < ?').bind(cutoffStr).run();
 
     // 更新清理時間戳
-    await updateLogCleanupTimestamp(db, kv, hkStr);
+    await updateLogCleanupTimestamp(db, kv, hkStr, siteId);
 
     // 記錄清理日誌
     try {
@@ -1961,7 +1964,7 @@ async function handleScheduledLogCleanup(
 }
 
 /** 更新日誌清理時間戳到 ay_config */
-async function updateLogCleanupTimestamp(db: D1Database, kv: KVNamespace, timestamp: string): Promise<void> {
+async function updateLogCleanupTimestamp(db: D1Database, kv: KVNamespace, timestamp: string, siteId: string = 'endoscopy'): Promise<void> {
   const existing = await db.prepare('SELECT id FROM ay_config WHERE name = ?').bind('log_last_cleanup').first<{ id: number }>();
   if (existing) {
     await db.prepare('UPDATE ay_config SET value = ? WHERE name = ?').bind(timestamp, 'log_last_cleanup').run();
@@ -1970,7 +1973,7 @@ async function updateLogCleanupTimestamp(db: D1Database, kv: KVNamespace, timest
     await db.prepare('INSERT INTO ay_config (name, value, type, sorting, description) VALUES (?, ?, ?, ?, ?)')
       .bind('log_last_cleanup', timestamp, meta.type, meta.sorting, meta.description).run();
   }
-  await kv.delete('config:all');
+  await clearConfigCache(kv, siteId);
 }
 
 /** 下載備份文件 (從 R2/S3 存儲) */

@@ -61,10 +61,23 @@ const TABS: { key: TabKey; label: string; icon: string }[] = [
 /** 版本更新歷史（硬編碼，時區：Asia/Hong_Kong） */
 const VERSIONS: VersionEntry[] = [
   {
+    version: 'v1.9.83',
+    date: '2026-12-24 17:45:00',
+    icon: '⚡',
+    latest: true,
+    changes: `⚡ Worker 請求數治理：CORS 統一收歸 Worker、config:all 站點隔離與記憶體微快取、幻燈片索引補齊
+
+📋 變更內容
+• 🛡️ CORS 與預檢快取修復：Pages 代理移除硬寫的 Access-Control-Allow-Origin: *，改為透傳 Worker 標頭；Worker 移至 await next() 後寫入 CORS 頭並統一補上 Access-Control-Max-Age: 86400，恢復 /admin/*、/auth/* 的 P0-2 白名單限制
+• 🌐 多站點 CORS 與配置隔離：多站點中間件移至 CORS 之前，並支援 ?site= query 參數（X-Site-Id 優先）供公開 GET 逐步去預檢；api_cors_origins 改以 URL.hostname 正規化比對（兼容後台 stripProtocol 與尾端斜杠）；KV config:all 改為 config:all:{siteId} 並新增 60s isolate 記憶體微快取
+• 🔀 防 Workers Cache 跨源污染：Workers Cache 僅依 URL + X-Site-Id 分區並會忽略 Vary: Origin，故公開可快取的 GET/HEAD 固定回傳 Access-Control-Allow-Origin: *（不帶 Credentials）；非快取與敏感端點保留精確 Origin + Credentials + Vary: Origin
+• 🗃️ 幻燈片索引補齊 (0011_slide_indexes.sql)：ay_slide 新增 (gid, status, sorting, id) 複合索引，ay_slide_group 新增 LOWER(pathname), sorting 表達式索引，消除全表掃描`,
+  },
+  {
     version: 'v1.9.82',
     date: '2026-10-29 15:00:00',
     icon: '✨',
-    latest: true,
+    latest: false,
     changes: `✨ 輪播圖分組體驗深度優化：未配路徑精確反饋、操作收納、排序接龍與首頁防刪
 
 📋 變更內容

@@ -78,77 +78,128 @@ type AppEnv = { Bindings: Env; Variables: { claims?: JwtClaims; siteDb?: D1Datab
 // strict: false → /api/v1/tags 和 /api/v1/tags/ 都能匹配（兼容尾部斜杠）
 const app = new Hono<AppEnv>({ strict: false });
 
-// ===== CORS 中間件 (動態域名校驗, 根據 api_cors_origins 配置) =====
-// P0-2 修復：admin/auth 端點不再默認允許 *，僅公開端點在未配置時回退到 *
-// 安全分析：admin SPA 通過 Service Binding 內部代理（無 Origin 頭），不受 CORS 影響
+// ===== 多站點上下文中間件（解析 X-Site-Id header 或 ?site= query → 路由到對應 D1 binding）=====
+// 必須置於 CORS 中間件之前，以便 CORS 讀取當前站點專屬的 api_cors_origins
+// 數據路由通過 siteDB(c) 獲取當前站點庫，認證/系統路由通過 primaryDB(c) 始終用主庫
+// 未攜帶 X-Site-Id / ?site= 或未知站點時，回退到主庫（endoscopy-cms）確保向後兼容
+app.use('*', async (c, next) => {
+  const siteId = c.req.header('X-Site-Id') || c.req.query('site') || 'endoscopy';
+  const registry = parseSiteRegistry(c.env.SITE_REGISTRY ?? '{}');
+  const entry = registry[siteId];
+  if (entry && entry.binding) {
+    const envBindings = c.env as unknown as Record<string, D1Database>;
+    const db = envBindings[entry.binding];
+    if (db) {
+      c.set('siteDb', db);
+      c.set('siteId', siteId);
+      c.set('siteName', entry.name);
+    }
+  }
+  await next();
+});
+
+/** 將 Origin 或後台填寫的 CORS 域名正規化為小寫 hostname（兼容無協議、帶協議、尾端斜杠與路徑） */
+function normalizeCorsHost(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return '';
+  if (trimmed === '*') return '*';
+  try {
+    const withScheme = /^https?:\/\//.test(trimmed) ? trimmed : `https://${trimmed}`;
+    return new URL(withScheme).hostname.toLowerCase();
+  } catch {
+    return trimmed.replace(/^https?:\/\//, '').split('/')[0].split(':')[0].trim();
+  }
+}
+
+// ===== CORS 中間件 (按站點動態域名校驗 + 記憶體微快取 + Access-Control-Max-Age: 86400) =====
+// - 敏感端點 (/admin/*, /auth/*)：嚴格依白名單校驗，未命中不設 CORS 頭（P0-2）
+// - 公開端點：命中白名單精確回顯 Origin + Credentials；未命中回退 *（不帶 Credentials）以避免測試站斷線
+// - 所有放行響應均附 Access-Control-Max-Age: 86400，使瀏覽器快取 OPTIONS 預檢 24 小時
 app.use('*', async (c, next) => {
   const origin = c.req.header('Origin');
   const path = new URL(c.req.url).pathname;
-  // 敏感端點：admin 管理接口 + auth 認證接口，未配置 CORS 時不允許跨域
   const isSensitivePath = path.startsWith('/api/v1/admin/') || path.startsWith('/api/v1/auth/');
 
-  // 從 KV 緩存讀取 CORS 配置
-  let allowedOrigin = isSensitivePath ? '' : '*'; // 敏感端點默認不允許，公開端點默認允許
+  let allowedOrigin = isSensitivePath ? '' : '*';
   let credentials = false;
 
   if (origin) {
     try {
-      const cached = await c.env.CONFIG_CACHE.get('config:all');
-      if (cached) {
-        const configs = JSON.parse(cached) as Record<string, string>;
-        const corsOrigins = configs.api_cors_origins || '';
-        if (corsOrigins) {
-          // 配置了 CORS 域名白名單, 檢查 Origin 是否允許
-          const origins = corsOrigins
-            .split(/[,，\n]/)
-            .map((o) => o.trim())
-            .filter(Boolean);
-          if (origins.includes('*')) {
-            // 即使配置了 *，敏感端點也改為精確匹配 Origin（安全加固）
-            allowedOrigin = isSensitivePath ? origin : '*';
-            if (isSensitivePath) credentials = true;
-          } else if (origins.includes(origin)) {
-            allowedOrigin = origin;
-            credentials = true;
-          } else {
-            // Origin 不在白名單中, 不設置 CORS 頭 (瀏覽器將拒絕跨域)
-            if (c.req.method === 'OPTIONS') {
-              return c.body(null, 204);
-            }
-            await next();
-            return;
-          }
+      const configs = await configService.getAllConfigs(siteDB(c), c.env.CONFIG_CACHE, currentSiteId(c));
+      const corsOrigins = configs.api_cors_origins || '';
+      if (corsOrigins) {
+        const originHost = normalizeCorsHost(origin);
+        const allowedHosts = corsOrigins
+          .split(/[,，\n]/)
+          .map(normalizeCorsHost)
+          .filter(Boolean);
+        if (allowedHosts.includes('*')) {
+          allowedOrigin = isSensitivePath ? origin : '*';
+          if (isSensitivePath) credentials = true;
+        } else if (originHost && allowedHosts.includes(originHost)) {
+          allowedOrigin = origin;
+          credentials = true;
         } else {
-          // 未配置 CORS 域名：敏感端點不設置 CORS 頭（阻止跨域瀏覽器訪問），公開端點允許 *
+          // 未命中白名單：敏感端點拒絕跨域；公開端點回退 *（不帶 Credentials）
           allowedOrigin = isSensitivePath ? '' : '*';
+          credentials = false;
         }
       } else {
-        // KV 無緩存：與未配置相同處理
         allowedOrigin = isSensitivePath ? '' : '*';
       }
     } catch {
-      // 配置讀取失敗：敏感端點保守拒絕，公開端點回退到 *
       allowedOrigin = isSensitivePath ? '' : '*';
     }
   }
 
-  // 敏感端點未匹配到允許的 Origin 時，不設置任何 CORS 頭（瀏覽器將拒絕跨域請求）
-  if (allowedOrigin) {
-    c.header('Access-Control-Allow-Origin', allowedOrigin);
-    c.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    c.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Key, X-Site-Id');
-    c.header('Access-Control-Max-Age', '86400');
+  const applyCorsHeaders = (targetHeaders: Headers) => {
+    if (!allowedOrigin) return;
+    targetHeaders.set('Access-Control-Allow-Origin', allowedOrigin);
+    targetHeaders.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    targetHeaders.set('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Key, X-Site-Id');
+    targetHeaders.set('Access-Control-Max-Age', '86400');
     if (credentials) {
-      c.header('Access-Control-Allow-Credentials', 'true');
-      c.header('Vary', 'Origin');
+      targetHeaders.set('Access-Control-Allow-Credentials', 'true');
+      const existingVary = targetHeaders.get('Vary');
+      const varyParts = new Set(
+        (existingVary ? existingVary.split(',') : []).map((v) => v.trim()).filter(Boolean),
+      );
+      varyParts.add('Origin');
+      targetHeaders.set('Vary', Array.from(varyParts).join(', '));
     }
-  }
+  };
 
   if (c.req.method === 'OPTIONS') {
-    return c.body(null, 204);
+    const h = new Headers();
+    applyCorsHeaders(h);
+    return new Response(null, { status: 204, headers: h });
   }
 
   await next();
+
+  // 在 await next() 之後寫入 CORS 頭，避免內層中間件替換 c.res = new Response(...) 時覆蓋遺失
+  // 重要：Cloudflare Workers Cache（cache.enabled: true）僅依 URL + X-Site-Id 分區，會忽略 Vary: Origin；
+  // 因此公開可快取的 GET/HEAD 響應必須固定使用 *（不帶 Credentials），避免首位訪問域名污染其他站點/測試站快取
+  if (allowedOrigin) {
+    const h = new Headers(c.res.headers);
+    const isPublicCacheable = !isSensitivePath
+      && (c.req.method === 'GET' || c.req.method === 'HEAD')
+      && (h.get('Cache-Control') || '').includes('public');
+    if (isPublicCacheable) {
+      h.set('Access-Control-Allow-Origin', '*');
+      h.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+      h.set('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Key, X-Site-Id');
+      h.set('Access-Control-Max-Age', '86400');
+      h.delete('Access-Control-Allow-Credentials');
+    } else {
+      applyCorsHeaders(h);
+    }
+    c.res = new Response(c.res.body, {
+      status: c.res.status,
+      statusText: c.res.statusText,
+      headers: h,
+    });
+  }
 });
 
 // ===== 安全 HTTP 響應頭 + 請求體大小限制中間件 =====
@@ -172,25 +223,6 @@ app.use('*', async (c, next) => {
   c.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
   // CSP: API 只返回 JSON，最嚴格策略（禁止任何資源加載/內聯腳本/iframe 嵌入）
   c.header('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
-});
-
-// ===== 多站點上下文中間件（解析 X-Site-Id header → 路由到對應 D1 binding）=====
-// 數據路由通過 siteDB(c) 獲取當前站點庫，認證/系統路由通過 primaryDB(c) 始終用主庫
-// 未攜帶 X-Site-Id 或未知站點時，回退到主庫（endoscopy-cms）確保向後兼容
-app.use('*', async (c, next) => {
-  const siteId = c.req.header('X-Site-Id') || 'endoscopy';
-  const registry = parseSiteRegistry(c.env.SITE_REGISTRY ?? '{}');
-  const entry = registry[siteId];
-  if (entry && entry.binding) {
-    const envBindings = c.env as unknown as Record<string, D1Database>;
-    const db = envBindings[entry.binding];
-    if (db) {
-      c.set('siteDb', db);
-      c.set('siteId', siteId);
-      c.set('siteName', entry.name);
-    }
-  }
-  await next();
 });
 
 // ===== JWT 驗證中間件 =====
@@ -337,10 +369,15 @@ app.use('/api/v1/*', async (c, next) => {
     const maxAge = isConfig ? 300 : 60;
     const swr = 300;
 
-    // 設置緩存頭 + Vary 實現多站點分區
+    // 設置緩存頭 + 合併 Vary（保留 CORS 中間件已設置的 Origin，避免覆蓋導致跨站/跨源緩存污染）
     const headers = new Headers(c.res.headers);
     headers.set('Cache-Control', `public, max-age=${maxAge}, stale-while-revalidate=${swr}`);
-    headers.set('Vary', 'X-Site-Id');
+    const existingVary = headers.get('Vary');
+    const varyParts = new Set(
+      (existingVary ? existingVary.split(',') : []).map((v) => v.trim()).filter(Boolean),
+    );
+    varyParts.add('X-Site-Id');
+    headers.set('Vary', Array.from(varyParts).join(', '));
     c.res = new Response(c.res.body, { status: c.res.status, statusText: c.res.statusText, headers });
   }
 });
@@ -443,7 +480,7 @@ app.get('/api/v1/contents/:idOrSlug', async (c) => {
   const idOrSlug = c.req.param('idOrSlug');
   const track = c.req.query('track') === '1';
   const status = c.req.query('status') || '';
-  return contentService.handleContentDetail(siteDB(c), idOrSlug, track, c.env.CONFIG_CACHE, status);
+  return contentService.handleContentDetail(siteDB(c), idOrSlug, track, c.env.CONFIG_CACHE, status, currentSiteId(c));
 });
 
 // ===== 前台公開接口 - 擴展模塊 =====
@@ -940,7 +977,7 @@ app.get('/api/v1/admin/configs', async (c) => {
   return configService.handleListConfigs(siteDB(c), c.env.CONFIG_CACHE, {
     accessKeyStore: c.env.S3_ACCESS_KEY_STORE,
     secretKeyStore: c.env.S3_SECRET_KEY_STORE,
-  });
+  }, currentSiteId(c));
 });
 
 app.put('/api/v1/admin/configs', async (c) => {
@@ -950,7 +987,7 @@ app.put('/api/v1/admin/configs', async (c) => {
   const result = await configService.handleUpdateConfig(siteDB(c), c.env.CONFIG_CACHE, body, {
     accessKeyStore: c.env.S3_ACCESS_KEY_STORE,
     secretKeyStore: c.env.S3_SECRET_KEY_STORE,
-  });
+  }, currentSiteId(c));
   // 清除 API 響應緩存
   await clearApiCacheRemnants(c.env.API_CACHE);
   return result;
@@ -995,7 +1032,7 @@ app.get('/api/v1/admin/storage/config', async (c) => {
   if (!claims) return err('未授權', 2002);
   return storageService.handleGetStorageConfig(siteDB(c), c.env.CONFIG_CACHE, {
     accessKeyStore: c.env.S3_ACCESS_KEY_STORE, secretKeyStore: c.env.S3_SECRET_KEY_STORE,
-  });
+  }, currentSiteId(c));
 });
 
 app.put('/api/v1/admin/storage/config', async (c) => {
@@ -1004,7 +1041,7 @@ app.put('/api/v1/admin/storage/config', async (c) => {
   const body = await c.req.json<Record<string, string>>();
   return storageService.handleUpdateStorageConfig(siteDB(c), c.env.CONFIG_CACHE, body, {
     accessKeyStore: c.env.S3_ACCESS_KEY_STORE, secretKeyStore: c.env.S3_SECRET_KEY_STORE,
-  });
+  }, currentSiteId(c));
 });
 
 app.post('/api/v1/admin/storage/test', async (c) => {
@@ -1012,7 +1049,7 @@ app.post('/api/v1/admin/storage/test', async (c) => {
   if (!claims) return err('未授權', 2002);
   return storageService.handleTestStorage(siteDB(c), c.env.CONFIG_CACHE, {
     accessKeyStore: c.env.S3_ACCESS_KEY_STORE, secretKeyStore: c.env.S3_SECRET_KEY_STORE,
-  });
+  }, currentSiteId(c));
 });
 
 app.post('/api/v1/admin/storage/upload', async (c) => {
@@ -1057,7 +1094,7 @@ app.get('/api/v1/admin/storage/presigned/:key{.+}', async (c) => {
 app.get('/api/v1/admin/media/config', async (c) => {
   const claims = await requireAuth(c);
   if (!claims) return err('未授權', 2002);
-  return storageService.handleGetMediaPublicConfig(siteDB(c), c.env.CONFIG_CACHE);
+  return storageService.handleGetMediaPublicConfig(siteDB(c), c.env.CONFIG_CACHE, currentSiteId(c));
 });
 
 app.get('/api/v1/admin/media', async (c) => {
@@ -1879,14 +1916,14 @@ app.get('/api/v1/admin/database/backup-status/:requestId', async (c) => {
 app.get('/api/v1/admin/database/backup-schedule', async (c) => {
   const claims = await requireAuth(c);
   if (!claims) return err('未授權', 2002);
-  return systemService.handleGetBackupSchedule(siteDB(c), c.env.CONFIG_CACHE);
+  return systemService.handleGetBackupSchedule(siteDB(c), c.env.CONFIG_CACHE, currentSiteId(c));
 });
 
 app.put('/api/v1/admin/database/backup-schedule', async (c) => {
   const claims = await requireAuth(c);
   if (!claims) return err('未授權', 2002);
   const body = await c.req.json();
-  return systemService.handleUpdateBackupSchedule(siteDB(c), c.env.CONFIG_CACHE, body);
+  return systemService.handleUpdateBackupSchedule(siteDB(c), c.env.CONFIG_CACHE, body, currentSiteId(c));
 });
 
 app.get('/api/v1/admin/database/backups/:filename{.+}', async (c) => {
@@ -1918,7 +1955,7 @@ app.post('/api/v1/admin/database/cleanup-logs', async (c) => {
   const claims = await requireAuth(c);
   if (!claims) return err('未授權', 2002);
   const days = parseInt(c.req.query('days') || '30', 10);
-  return systemService.handleCleanupLogs(siteDB(c), c.env.CONFIG_CACHE, days);
+  return systemService.handleCleanupLogs(siteDB(c), c.env.CONFIG_CACHE, days, currentSiteId(c));
 });
 
 // ===== 語義搜索 (Vectorize + Workers AI) =====

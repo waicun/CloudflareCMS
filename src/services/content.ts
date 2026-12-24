@@ -10,6 +10,7 @@ import { handleSaveContentExt } from './model';
 import { nowStr } from '../utils/datetime';
 import { sanitizeHtml, stripHtmlTags } from '../utils/sanitize';
 import { applyTagLinks, type TagLink } from '../utils/tagLink';
+import { getConfig } from './config';
 
 /** P2: 字段長度限制（合理略寬，新聞網站場景） */
 const FIELD_LENGTH_LIMITS: Record<string, number> = {
@@ -248,6 +249,7 @@ export async function handleContentDetail(
   track: boolean,
   kv?: KVNamespace,
   statusFilter: string = '',
+  siteId: string = 'endoscopy',
 ): Promise<Response> {
   const isNumericId = /^\d+$/.test(idOrSlug);
   let content: Record<string, unknown> & { visits?: number; id?: number } | null;
@@ -345,17 +347,12 @@ export async function handleContentDetail(
       ).all<{ name: string; link: string }>()
 
       if (tagRows.results.length > 0) {
-        // 讀取替換次數配置（默認 3）
+        // 讀取替換次數配置（默認 3，走 60s 記憶體微快取 + 按站點隔離 KV）
         let maxReplace = 3
         if (kv) {
-          const configVal = await kv.get('config:all')
-          if (configVal) {
-            try {
-              const configs = JSON.parse(configVal) as Record<string, string>
-              const parsed = parseInt(configs['content_tags_replace_num'] || '3', 10)
-              if (parsed > 0) maxReplace = parsed
-            } catch { /* KV 數據損壞，使用默認值 */ }
-          }
+          const val = await getConfig(db, kv, 'content_tags_replace_num', '3', siteId)
+          const parsed = parseInt(val || '3', 10)
+          if (parsed > 0) maxReplace = parsed
         }
 
         const tags: TagLink[] = tagRows.results.map((t) => ({ name: t.name, link: t.link }))

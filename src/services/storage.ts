@@ -342,8 +342,9 @@ export async function getS3Config(
   db: D1Database,
   kv: KVNamespace,
   s3Secrets?: S3Secrets,
+  siteId: string = 'endoscopy',
 ): Promise<S3Config | null> {
-  const configs = await getAllConfigs(db, kv);
+  const configs = await getAllConfigs(db, kv, siteId);
   const endpoint = (configs['s3_endpoint'] || '').trim();
   const storeAccessKey = s3Secrets ? await s3Secrets.accessKeyStore.get().catch(() => null) : null;
   const storeSecretKey = s3Secrets ? await s3Secrets.secretKeyStore.get().catch(() => null) : null;
@@ -449,7 +450,7 @@ export async function handleUpload(
     return err(`不支援的文件類型: ${detectedType || '未知'}，僅允許圖片/視頻/音頻/PDF/文本/ZIP`, 1001);
   }
 
-  const s3Config = await getS3Config(db, kv, s3Secrets);
+  const s3Config = await getS3Config(db, kv, s3Secrets, siteId);
   if (!s3Config) {
     return err('S3 存儲未配置，請在系統設置中配置存儲參數', 1005);
   }
@@ -544,8 +545,9 @@ export async function handleTestStorage(
   db: D1Database,
   kv: KVNamespace,
   s3Secrets?: S3Secrets,
+  siteId: string = 'endoscopy',
 ): Promise<Response> {
-  const s3Config = await getS3Config(db, kv, s3Secrets);
+  const s3Config = await getS3Config(db, kv, s3Secrets, siteId);
   if (!s3Config) {
     return err('S3 存儲未配置，請先填寫所有必填項', 1001);
   }
@@ -576,8 +578,9 @@ export async function handleGetStorageConfig(
   db: D1Database,
   kv: KVNamespace,
   s3Secrets?: S3Secrets,
+  siteId: string = 'endoscopy',
 ): Promise<Response> {
-  const configs = await getAllConfigs(db, kv);
+  const configs = await getAllConfigs(db, kv, siteId);
   // v1.8.7：密鑰從 Secrets Store 讀取，僅返回 *** 或空字符串（不暴露明文）
   const accessKeyVal = s3Secrets ? (await s3Secrets.accessKeyStore.get()) ?? '' : '';
   const secretKeyVal = s3Secrets ? (await s3Secrets.secretKeyStore.get()) ?? '' : '';
@@ -599,8 +602,9 @@ export async function handleGetStorageConfig(
 export async function handleGetMediaPublicConfig(
   db: D1Database,
   kv: KVNamespace,
+  siteId: string = 'endoscopy',
 ): Promise<Response> {
-  const configs = await getAllConfigs(db, kv);
+  const configs = await getAllConfigs(db, kv, siteId);
   return okData({
     s3_public_url: configs['s3_public_url'] || '',
     s3_endpoint: configs['s3_endpoint'] || '',
@@ -614,6 +618,7 @@ export async function handleUpdateStorageConfig(
   kv: KVNamespace,
   body: Record<string, string>,
   s3Secrets?: S3Secrets,
+  siteId: string = 'endoscopy',
 ): Promise<Response> {
   // v1.8.7：s3_access_key / s3_secret_key 寫入 Secrets Store，其餘字段寫入 D1
   const fields = [
@@ -650,7 +655,7 @@ export async function handleUpdateStorageConfig(
   }
 
   // 清除配置緩存
-  await clearConfigCache(kv);
+  await clearConfigCache(kv, siteId);
 
   return ok('存儲配置已更新');
 }
@@ -663,7 +668,7 @@ export async function handleListMedia(
   s3Secrets?: S3Secrets,
   siteId: string = 'endoscopy',
 ): Promise<Response> {
-  const s3Config = await getS3Config(db, kv, s3Secrets);
+  const s3Config = await getS3Config(db, kv, s3Secrets, siteId);
   if (!s3Config) {
     return err('S3 存儲未配置，請先在存儲設置中配置', 1005);
   }
@@ -842,7 +847,7 @@ export async function handleCleanUnused(
   s3Secrets?: S3Secrets,
   siteId: string = 'endoscopy',
 ): Promise<Response> {
-  const s3Config = await getS3Config(db, kv, s3Secrets);
+  const s3Config = await getS3Config(db, kv, s3Secrets, siteId);
   if (!s3Config) {
     return err('S3 存儲未配置', 1005);
   }

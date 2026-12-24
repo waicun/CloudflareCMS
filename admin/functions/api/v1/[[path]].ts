@@ -41,19 +41,13 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       body: context.request.body,
     });
 
-    // 複製響應，添加 CORS 頭
-    const newResponse = new Response(response.body, {
+    // 透傳 Worker 響應與 CORS 頭（由 Worker 統一依站點白名單與 P0-2 安全規則控制）
+    // 不在此層硬寫 Access-Control-Allow-Origin: *，避免覆蓋 Access-Control-Max-Age 或繞過 admin/auth 限制
+    return new Response(response.body, {
       status: response.status,
       statusText: response.statusText,
       headers: response.headers,
     });
-
-    newResponse.headers.set('Access-Control-Allow-Origin', '*');
-    newResponse.headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    // 前端實際發送 X-Site-Id 頭（多站點路由），需明確放行；保留 X-API-Key 以兼容舊客戶端
-    newResponse.headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Site-Id, X-API-Key');
-
-    return newResponse;
   } catch (e) {
     // Service Binding 調用失敗（不暴露請求詳情给前端）
     return new Response(

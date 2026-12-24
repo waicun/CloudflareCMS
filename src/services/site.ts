@@ -510,6 +510,8 @@ CREATE TABLE IF NOT EXISTS ay_slide_group (
   pathname TEXT DEFAULT '',
   sorting INTEGER DEFAULT 255, create_time TEXT, update_time TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_slide_gid_status_sort ON ay_slide (gid, status, sorting, id);
+CREATE INDEX IF NOT EXISTS idx_slide_group_pathname_lower ON ay_slide_group (LOWER(pathname), sorting);
 INSERT OR IGNORE INTO ay_slide_group (gid, name, pathname, sorting, create_time, update_time)
 VALUES ('1', '首頁輪播', '/', 1, datetime('now', '+8 hours'), datetime('now', '+8 hours'));
 INSERT OR IGNORE INTO ay_slide_group (gid, name, pathname, sorting, create_time, update_time)
