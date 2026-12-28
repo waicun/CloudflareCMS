@@ -61,10 +61,21 @@ const TABS: { key: TabKey; label: string; icon: string }[] = [
 /** 版本更新歷史（硬編碼，時區：Asia/Hong_Kong） */
 const VERSIONS: VersionEntry[] = [
   {
+    version: 'v1.9.84',
+    date: '2026-12-28 11:40:00',
+    icon: '🗄️',
+    latest: true,
+    changes: `🗄️ 公開 API 邊緣快取拉長至 1 天（86400s）並啟用 Cache-Tag 主動清除
+
+📋 變更內容
+• ⏱️ 長效邊緣快取（測試期 1 天）：公開 GET（/slides、/contents、/singles、/sorts、/nav、/links、/tags、/labels、/company、/site、/booking）統一調整為 Cache-Control: public, max-age=86400, stale-while-revalidate=300（/search 與預覽參數維持不快取）
+• 🏷️ Cache-Tag 與寫入即清：響應自動附加 site:{siteId}、res:{siteId}:{resource} 標籤；後台任何 POST/PUT/DELETE 成功時，透過 Workers Cache 原生 ctx.cache.purge({ tags }) 即時清除對應站點資源快取（定時發布 Cron / Queue 上線新文章時同步清除 contents 快取）`,
+  },
+  {
     version: 'v1.9.83',
     date: '2026-12-24 17:45:00',
     icon: '⚡',
-    latest: true,
+    latest: false,
     changes: `⚡ Worker 請求數治理：CORS 統一收歸 Worker、config:all 站點隔離與記憶體微快取、幻燈片索引補齊
 
 📋 變更內容

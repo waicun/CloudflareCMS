@@ -25,9 +25,10 @@
  *   - scode (text)      欄目編碼
  *   - acode (text)      站點標識（站點 ID，如 endoscopy/smile/vision）
  */
-import type { D1Database, Queue } from '@cloudflare/workers-types';
+import type { CacheContext, D1Database, Queue } from '@cloudflare/workers-types';
 import { okData, ok, err } from '../utils/response';
 import { nowStr } from '../utils/datetime';
+import { purgeWorkerCacheTags } from './cache';
 
 /** Queue 消息載荷: 定時發布任務 */
 export interface PublishMessage {
@@ -112,6 +113,7 @@ export async function handleScheduledPublish(
   db: D1Database,
   queue: Queue<PublishMessage> | null,
   siteId: string = 'endoscopy',
+  cacheCtx?: CacheContext,
 ): Promise<void> {
   try {
     const result = await db.prepare(
@@ -124,6 +126,7 @@ export async function handleScheduledPublish(
 
     const changes = result.meta?.changes ?? 0;
     if (changes > 0) {
+      await purgeWorkerCacheTags(cacheCtx, [`res:${siteId}:contents`]);
       await logEvent(db, 'publish', `[${siteId}] 定時發布成功: ${changes} 篇文章到期, 已自動發布上線`);
     }
   } catch (e) {
@@ -145,8 +148,9 @@ export async function handleScheduledPublish(
 export async function handleQueuePublish(
   db: D1Database,
   message: PublishMessage,
+  cacheCtx?: CacheContext,
 ): Promise<void> {
-  const { articleId } = message;
+  const { articleId, siteId = 'endoscopy' } = message;
 
   try {
     const result = await db.prepare(
@@ -157,6 +161,7 @@ export async function handleQueuePublish(
 
     const changes = result.meta?.changes ?? 0;
     if (changes > 0) {
+      await purgeWorkerCacheTags(cacheCtx, [`res:${siteId}:contents`]);
       await logEvent(
         db,
         'publish',

@@ -14,7 +14,7 @@
  *   /api/v1/admin/*          - 管理接口 (需 JWT)
  */
 import { Hono, type Context, type MiddlewareHandler } from 'hono';
-import type { D1Database, KVNamespace, Queue, VectorizeIndex, Ai, RateLimit, Flagship, SecretsStoreSecret } from '@cloudflare/workers-types';
+import type { CacheContext, D1Database, KVNamespace, Queue, VectorizeIndex, Ai, RateLimit, Flagship, SecretsStoreSecret } from '@cloudflare/workers-types';
 
 import { extractToken, verifyJwt, type JwtClaims } from './utils/jwt';
 import { isTokenBlacklisted, hasMenuPermission, reloadUserPermissions, reloadUserPermissionsCached } from './services/auth';
@@ -34,7 +34,7 @@ import * as siteService from './services/site';
 import * as formsService from './services/forms';
 import * as bookingService from './services/booking';
 import { loginRateLimit, formRateLimit, publicRateLimit, adminRateLimit } from './services/ratelimit';
-import { clearContentCache, clearApiCacheRemnants } from './services/cache';
+import { clearContentCache, clearApiCacheRemnants, getPublicCacheTags, getAdminPurgeTags, purgeWorkerCacheTags } from './services/cache';
 import * as vectorizeService from './services/vectorize';
 import * as schedulerService from './services/scheduler';
 import type { PublishMessage } from './services/scheduler';
@@ -337,8 +337,8 @@ function requireSuperAdmin(): MiddlewareHandler<AppEnv> {
 // 攔截 FLAG_REGISTRY 中 protectedRoutes 定義的端點，開關關閉時返回 403
 app.use('/api/v1/*', autoRouteProtection());
 
-// ===== Workers Cache 中間件（聲明式邊緣緩存，2026 新功能）=====
-// 為公開 GET 請求設置 Cache-Control 頭，配合 wrangler.jsonc 的 cache.enabled 實現邊緣緩存
+// ===== Workers Cache 中間件（聲明式邊緣緩存 + Cache-Tag 主動清除）=====
+// v1.9.84：公開 GET 緩存測試期拉長為 86400s（1 天，SWR 300s），配合 Cache-Tag 在後台發佈/更新時主動 purge
 // 排除項：
 //   /api/v1/admin/* — 管理接口（Authorization 頭）
 //   /api/v1/auth/*  — 認證接口（返回用戶專屬數據，嚴禁跨用戶快取）
@@ -346,9 +346,26 @@ app.use('/api/v1/*', autoRouteProtection());
 // 多站點通過 Vary: X-Site-Id 實現緩存分區，防止跨站污染
 app.use('/api/v1/*', async (c, next) => {
   await next();
+  const path = c.req.path;
+
+  // 後台寫操作成功時，按資源標籤主動清除對應站點的 Workers Cache
+  if (
+    path.startsWith('/api/v1/admin/')
+    && (c.req.method === 'POST' || c.req.method === 'PUT' || c.req.method === 'DELETE')
+    && c.res.status >= 200 && c.res.status < 300
+  ) {
+    const tags = getAdminPurgeTags(path, currentSiteId(c));
+    if (tags.length > 0) {
+      try {
+        const execCtx = c.executionCtx as unknown as { waitUntil: (p: Promise<unknown>) => void; cache?: CacheContext };
+        execCtx.waitUntil(purgeWorkerCacheTags(execCtx.cache, tags));
+      } catch { /* 非 Worker fetch 上下文忽略 */ }
+    }
+    return;
+  }
+
   // 僅對公開 GET、成功響應設置緩存頭
-  if (c.req.method === 'GET' && !c.req.path.startsWith('/api/v1/admin') && !c.req.path.startsWith('/api/v1/auth') && c.res.status === 200) {
-    const path = c.req.path;
+  if (c.req.method === 'GET' && !path.startsWith('/api/v1/admin') && !path.startsWith('/api/v1/auth') && c.res.status === 200) {
     // 搜索結果不緩存（實時性要求高）
     if (path.includes('/search')) return;
 
@@ -363,15 +380,15 @@ app.use('/api/v1/*', async (c, next) => {
       return;
     }
 
-    // v1.9.77 SWR 倒置法：配置類 300s，內容類 60s，stale-while-revalidate=300
-    // 確保高頻大眾訪問 0-CPU 攔截省額度，文案修改後 60s 內前台全網自動刷新
-    const isConfig = path.includes('/company') || path.includes('/site') || path.includes('/nav') || path.startsWith('/api/v1/sorts');
-    const maxAge = isConfig ? 300 : 60;
+    // v1.9.84：統一拉長為 86400s（1 天）+ SWR 300s，搭配 Cache-Tag 在後台發佈/更新時即時 purge
+    const maxAge = 86400;
     const swr = 300;
+    const tags = getPublicCacheTags(path, currentSiteId(c));
 
-    // 設置緩存頭 + 合併 Vary（保留 CORS 中間件已設置的 Origin，避免覆蓋導致跨站/跨源緩存污染）
+    // 設置緩存頭 + Cache-Tag + 合併 Vary
     const headers = new Headers(c.res.headers);
     headers.set('Cache-Control', `public, max-age=${maxAge}, stale-while-revalidate=${swr}`);
+    headers.set('Cache-Tag', tags.join(','));
     const existingVary = headers.get('Vary');
     const varyParts = new Set(
       (existingVary ? existingVary.split(',') : []).map((v) => v.trim()).filter(Boolean),
@@ -2110,7 +2127,7 @@ app.onError((e, c) => {
 // ===== Queues 消費者 (定時發布 + 異步備份) =====
 export default {
   fetch: app.fetch,
-  async queue(batch: MessageBatch<PublishMessage | BackupMessage>, env: Env): Promise<void> {
+  async queue(batch: MessageBatch<PublishMessage | BackupMessage>, env: Env, ctx: ExecutionContext): Promise<void> {
     // 根據隊列名稱分派處理器
     if (batch.queue === 'backup-queue') {
       // ===== 備份隊列消費者 (v1.9.47) =====
@@ -2150,7 +2167,7 @@ export default {
         const entry = registry[siteId];
         const envBindings = env as unknown as Record<string, D1Database>;
         const db = (entry && entry.binding && envBindings[entry.binding]) || env.DB;
-        await schedulerService.handleQueuePublish(db, body);
+        await schedulerService.handleQueuePublish(db, body, ctx.cache);
         msg.ack();
       } catch (e) {
         console.error('定時發布失敗:', e);
@@ -2166,7 +2183,7 @@ export default {
       const db = envBindings[site.binding];
       if (db) {
         // 定時發布
-        ctx.waitUntil(schedulerService.handleScheduledPublish(db, env.PUBLISH_QUEUE, site.siteId));
+        ctx.waitUntil(schedulerService.handleScheduledPublish(db, env.PUBLISH_QUEUE, site.siteId, ctx.cache));
         // 定時備份檢查（v1.9.47: 改用 Queue 異步執行，Cron 只投遞任務）
         ctx.waitUntil(systemService.handleScheduledBackup(db, env.CONFIG_CACHE, site.siteId, {
           accessKeyStore: env.S3_ACCESS_KEY_STORE, secretKeyStore: env.S3_SECRET_KEY_STORE,
@@ -2175,7 +2192,7 @@ export default {
     }
     // 兜底：如果沒有註冊站點，至少處理主庫
     if (sites.length === 0) {
-      ctx.waitUntil(schedulerService.handleScheduledPublish(env.DB, env.PUBLISH_QUEUE, 'endoscopy'));
+      ctx.waitUntil(schedulerService.handleScheduledPublish(env.DB, env.PUBLISH_QUEUE, 'endoscopy', ctx.cache));
       ctx.waitUntil(systemService.handleScheduledBackup(env.DB, env.CONFIG_CACHE, 'endoscopy', {
         accessKeyStore: env.S3_ACCESS_KEY_STORE, secretKeyStore: env.S3_SECRET_KEY_STORE,
       }, env.BACKUP_QUEUE));
